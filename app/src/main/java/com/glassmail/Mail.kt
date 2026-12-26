@@ -15,6 +15,7 @@ data class Mail(
 interface MailRepository {
     val mail: StateFlow<List<Mail>>
     fun update(id: Int, change: (Mail) -> Mail)
+    fun updateAll(ids: Set<Int>, change: (Mail) -> Mail)
     fun saveDraft(id: Int?, to: String, subject: String, body: String)
 }
 
@@ -53,6 +54,8 @@ class DemoRepository : MailRepository {
     override val mail = state.asStateFlow()
     override fun update(id: Int, change: (Mail) -> Mail) =
         state.update { list -> list.map { if (it.id == id) change(it) else it } }
+    override fun updateAll(ids: Set<Int>, change: (Mail) -> Mail) =
+        state.update { list -> list.map { if (it.id in ids) change(it) else it } }
     override fun saveDraft(id: Int?, to: String, subject: String, body: String) = state.update { list ->
         val draft = Mail(id ?: (list.maxOf { it.id } + 1), "Draft", subject, body, "Now", to = to, folder = Folder.Drafts)
         if (id == null) listOf(draft) + list else list.map { if (it.id == id) draft else it }
@@ -62,6 +65,8 @@ class DemoRepository : MailRepository {
 class MailViewModel(private val repo: MailRepository = DemoRepository()) : ViewModel() {
     val mail = repo.mail
     fun read(id: Int) = repo.update(id) { it.copy(unread = false) }
+    fun readAll(ids: Set<Int>) = repo.updateAll(ids) { it.copy(unread = false) }
+    fun moveAll(ids: Set<Int>, to: Folder) = repo.updateAll(ids) { it.copy(folder = to) }
     fun star(id: Int) = repo.update(id) { it.copy(starred = !it.starred) }
     fun move(id: Int, to: Folder) = repo.update(id) { it.copy(folder = to) }
     fun saveDraft(id: Int?, to: String, subject: String, body: String) = repo.saveDraft(id, to, subject, body)

@@ -1,84 +1,75 @@
 package com.glassmail
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.dropShadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.shadow.Shadow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.RoundRect
-import androidx.compose.ui.geometry.toRect
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.chrisbanes.haze.HazeInput
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.glass.GlassOptics
-import dev.chrisbanes.haze.glass.GlassStyle
-import dev.chrisbanes.haze.glass.OpticalSizePoint
-import dev.chrisbanes.haze.glass.OpticalSizeValue
-import dev.chrisbanes.haze.glass.RefractionProfile
-import dev.chrisbanes.haze.glass.hazeGlass
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.shadow.Shadow as BackdropShadow
 
-/** Live Haze glass, for controls with scrolling content behind them. */
+/** Shared so the shape is not rebuilt on every recomposition. */
+private val Capsule = RoundedCornerShape(50)
+
+/** Live glass (Kyant Backdrop), for controls with scrolling content behind them. */
 @Composable
-fun Modifier.liquidGlass(state: HazeState): Modifier {
-    val dark = isSystemInDarkTheme()
-    val style = remember(dark) {
-        GlassStyle.regular.then {
-            shape(RoundedCornerShape(50))
-            tint(Color.Transparent)                          // whiteness
-            specularIntensity(if (dark) 0.38f else 0.48f)    // shine, 0 to 1
-            chromaticAberrationStrength(0f)                  // colour fringe, 0 to 1
-            optics(GlassOptics(
-                blurRadius = OpticalSizeValue.Responsive(    // frost
-                    OpticalSizePoint(64.dp, 20.dp),
-                    OpticalSizePoint(176.dp, 24.dp),
-                    OpticalSizePoint(220.dp, 25.dp),
-                ),
-                refractionStrength = 0.7f,                   // distortion, 0 to 1
-                depth = OpticalSizeValue.Responsive(
-                    OpticalSizePoint(64.dp, 0.65f),
-                    OpticalSizePoint(176.dp, 1f),
-                    OpticalSizePoint(220.dp, 1f),
-                ),
-                refractionDisplacement = 48.dp,
-                refractionProfile = RefractionProfile.Edge(20.dp),
-                refractionHeightFraction = 0.15f,
-                refractionFoldStrength = 0f,
-                refractionDetailIntensity = 0f,
-            ))
-        }
-    }
-    return softShadow().hazeGlass(input = HazeInput.Sources(state), style = style).clip(RoundedCornerShape(50))
+fun Modifier.liquidGlass(backdrop: Backdrop): Modifier {
+    val tint = if (isSystemInDarkTheme()) Color.Black.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.28f)
+    return drawBackdrop(
+        backdrop = backdrop,
+        shape = { Capsule },
+        effects = {
+            vibrancy()
+            blur(8.dp.toPx())                  // frost: lower is clearer and cheaper
+            lens(12.dp.toPx(), 24.dp.toPx())   // curved edge refraction (Android 13+)
+        },
+        highlight = null,                      // no bright border
+        shadow = { BackdropShadow(radius = 24.dp, color = Color.Black.copy(alpha = 0.14f)) },
+        onDrawSurface = { drawRect(tint) },
+    ).clip(Capsule).glassRim()
 }
 
-/** Feathered shadow drawn only outside the shape. corner = null means a capsule. */
-fun Modifier.softShadow(blur: Dp = 24.dp, corner: Dp? = null) = drawWithCache {
-    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        color = android.graphics.Color.WHITE
-        setShadowLayer(blur.toPx(), 0f, blur.toPx() / 5f, 0x1F000000)
-    }
+/** Soft shadow with no white fill, so no pale fringe around the edge. */
+fun Modifier.softShadow(shape: Shape, blur: Dp = 24.dp) = dropShadow(
+    shape, Shadow(radius = blur, color = Color.Black.copy(alpha = 0.14f), offset = DpOffset(0.dp, blur / 5)),
+)
+
+/** Curved-glass edge: faint overlapping strokes that fade inward, so there is no visible border line. */
+fun Modifier.glassRim(corner: Dp? = null) = drawWithCache {
     val r = corner?.toPx() ?: (size.minDimension / 2f)
-    val outline = Path().apply { addRoundRect(RoundRect(size.toRect(), CornerRadius(r))) }
-    onDrawBehind {
-        clipPath(outline, ClipOp.Difference) {
-            drawIntoCanvas { it.nativeCanvas.drawRoundRect(0f, 0f, size.width, size.height, r, r, paint) }
+    val shade = Brush.verticalGradient(
+        listOf(Color.White.copy(alpha = 0.035f), Color.White.copy(alpha = 0.01f), Color.White.copy(alpha = 0.02f)),
+    )
+    val widths = floatArrayOf(10.dp.toPx(), 7.dp.toPx(), 4.dp.toPx(), 2.dp.toPx())
+    onDrawWithContent {
+        drawContent()
+        // Drawn centred on the edge; the caller's clip keeps only the inner half.
+        widths.forEach {
+            drawRoundRect(shade, cornerRadius = CornerRadius(r), style = Stroke(it))
         }
     }
 }
 
 /** Glass look for buttons inside the content, which cannot sample their own backdrop. */
 fun Modifier.glassFill(color: Color, corner: Dp? = null): Modifier {
-    val shape = if (corner == null) RoundedCornerShape(50) else RoundedCornerShape(corner)
-    val sheen = if (color.luminance() < 0.1f) 0.12f else 0.45f
-    return softShadow(12.dp, corner)
+    val shape = if (corner == null) Capsule else RoundedCornerShape(corner)
+    return softShadow(shape, 12.dp)
         .clip(shape)
         .background(color)
-        .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = sheen), Color.Transparent, Color.White.copy(alpha = sheen * 0.3f))))
-//        .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = sheen * 2), Color(0x12000000))), shape)
+        .glassRim(corner)
 }
