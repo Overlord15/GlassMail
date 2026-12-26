@@ -2,6 +2,7 @@ package com.glassmail
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -16,13 +17,43 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.glass.GlassOptics
 import dev.chrisbanes.haze.glass.GlassStyle
+import dev.chrisbanes.haze.glass.OpticalSizePoint
+import dev.chrisbanes.haze.glass.OpticalSizeValue
+import dev.chrisbanes.haze.glass.RefractionProfile
 import dev.chrisbanes.haze.glass.hazeGlass
 
 /** Live Haze glass, for controls with scrolling content behind them. */
 @Composable
 fun Modifier.liquidGlass(state: HazeState): Modifier {
-    val style = remember { GlassStyle.regular.then { shape(RoundedCornerShape(50)) } }
+    val dark = isSystemInDarkTheme()
+    val style = remember(dark) {
+        GlassStyle.regular.then {
+            shape(RoundedCornerShape(50))
+            tint(Color.Transparent)                          // whiteness
+            specularIntensity(if (dark) 0.38f else 0.48f)    // shine, 0 to 1
+            chromaticAberrationStrength(0f)                  // colour fringe, 0 to 1
+            optics(GlassOptics(
+                blurRadius = OpticalSizeValue.Responsive(    // frost
+                    OpticalSizePoint(64.dp, 20.dp),
+                    OpticalSizePoint(176.dp, 24.dp),
+                    OpticalSizePoint(220.dp, 25.dp),
+                ),
+                refractionStrength = 0.7f,                   // distortion, 0 to 1
+                depth = OpticalSizeValue.Responsive(
+                    OpticalSizePoint(64.dp, 0.65f),
+                    OpticalSizePoint(176.dp, 1f),
+                    OpticalSizePoint(220.dp, 1f),
+                ),
+                refractionDisplacement = 48.dp,
+                refractionProfile = RefractionProfile.Edge(20.dp),
+                refractionHeightFraction = 0.15f,
+                refractionFoldStrength = 0f,
+                refractionDetailIntensity = 0f,
+            ))
+        }
+    }
     return softShadow().hazeGlass(input = HazeInput.Sources(state), style = style).clip(RoundedCornerShape(50))
 }
 
@@ -49,5 +80,5 @@ fun Modifier.glassFill(color: Color, corner: Dp? = null): Modifier {
         .clip(shape)
         .background(color)
         .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = sheen), Color.Transparent, Color.White.copy(alpha = sheen * 0.3f))))
-        .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = sheen * 2), Color(0x12000000))), shape)
+//        .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = sheen * 2), Color(0x12000000))), shape)
 }

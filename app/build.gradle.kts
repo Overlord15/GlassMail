@@ -4,7 +4,7 @@ plugins {
 }
 android {
     namespace = "com.glassmail"
-    compileSdk = 37
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig { applicationId = "com.glassmail"; minSdk = 36; targetSdk = 36; versionCode = 1; versionName = "0.2" }
     buildTypes {
         release {
@@ -18,6 +18,7 @@ android {
 }
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.11.01"))
+    implementation("androidx.compose.foundation:foundation:1.13.1")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4")

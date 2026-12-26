@@ -16,7 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.layer.GraphicsLayer
+import dev.chrisbanes.haze.*
 import androidx.compose.ui.graphics.vector.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -42,16 +42,6 @@ private val Bold = FontWeight.Bold
 private val Semi = FontWeight.SemiBold
 private val ink: Color @Composable get() = MaterialTheme.colorScheme.onSurface
 private val soft: Color @Composable get() = if (isSystemInDarkTheme()) Color(0xFF2C2C2E) else Color(0xFFEFEFF2)
-
-private val PATHS = mapOf(
-    "back" to "M15 5l-7 7 7 7", "up" to "M6 15l6-6 6 6", "down" to "M6 9l6 6 6-6",
-    "close" to "M6 6l12 12M18 6L6 18", "send" to "M12 20V5M6 11l6-6 6 6",
-    "trash" to "M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13", "folder" to "M3 6h6l2 2h10v11H3z",
-    "reply" to "M10 6L4 12l6 6M4 12h9q7 0 7 7", "compose" to "M11 5H4v15h15v-7M10 14l1-4 8-8 3 3-8 8z",
-    "filter" to "M4 7h16M7 12h10M10 17h4", "search" to "M4 10a6 6 0 1 0 12 0a6 6 0 1 0-12 0M15 15l5 5",
-    "mail" to "M3 6h18v12H3zM3 7l9 7 9-7", "star" to "M12 3l3 6 6 1-4 4 1 7-6-3-6 3 1-7-4-4 6-1z",
-    "more" to "M5 12h.01M12 12h.01M19 12h.01", "user" to "M8 8a4 4 0 1 0 8 0a4 4 0 1 0-8 0M4 21q1-7 8-7t8 7",
-)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -100,7 +90,7 @@ fun App(vm: MailViewModel = viewModel()) {
             }, bar = { b ->
                 if (selected == null) {
                     GlassBtn(b, "filter", 48.dp, if (unreadOnly) Blue else ink) { unreadOnly = !unreadOnly }
-                    GlassBox(b, Modifier.weight(1f).padding(horizontal = 20.dp).height(48.dp), { nav.navigate("compose") }) { T("New Message", 15, Semi) }
+                    GlassBox(b, Modifier.weight(1f).padding(horizontal = 10.dp).height(48.dp), { nav.navigate("compose") }) { T("New Message", 15, Semi) }
                     GlassBtn(b, "compose", 48.dp) { nav.navigate("compose") }
                 } else {
                     GlassBtn(b, "trash", 48.dp) { moveSelected(Folder.Trash) }
@@ -153,8 +143,8 @@ fun App(vm: MailViewModel = viewModel()) {
                         T(label, 14, Semi, mod = Modifier.padding(horizontal = 22.dp))
                     }
                 }
-            }) {
-                Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp, 12.dp).padding(bottom = 170.dp),
+            }, under = true) {
+                Column(Modifier.verticalScroll(rememberScrollState()).statusBarsPadding().padding(top = 56.dp).padding(20.dp, 12.dp).padding(bottom = 170.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Avatar(m, Modifier)
@@ -215,7 +205,7 @@ fun App(vm: MailViewModel = viewModel()) {
             Page(top = { b ->
                 GlassBtn(b, "close") { nav.popBackStack() }
                 val ready = "$to$subject$body".isNotBlank()
-                Box(Modifier.size(44.dp).liquidGlass(b, color = Blue.copy(alpha = if (ready) 0.82f else 0.45f)).clickable(enabled = ready) {
+                Box(Modifier.size(44.dp).glassFill(Blue.copy(alpha = if (ready) 1f else 0.45f)).clickable(enabled = ready) {
                     vm.saveDraft(id, to, subject, body)
                     Toast.makeText(context, "Sending needs an account. Saved to Drafts.", Toast.LENGTH_LONG).show()
                     nav.popBackStack()
@@ -239,18 +229,20 @@ fun App(vm: MailViewModel = viewModel()) {
 }
 
 /** Glass controls are siblings of the recorded content, never children of it. */
+@OptIn(ExperimentalHazeApi::class)
 @Composable
 fun Page(
-    top: @Composable RowScope.(GraphicsLayer) -> Unit = {}, bar: @Composable RowScope.(GraphicsLayer) -> Unit = {},
-    above: @Composable RowScope.(GraphicsLayer) -> Unit = {},
-    inset: Dp = 56.dp, topPad: Dp = 6.dp, bg: Color = MaterialTheme.colorScheme.background,
+    top: @Composable RowScope.(HazeState?) -> Unit = {}, bar: @Composable RowScope.(HazeState?) -> Unit = {},
+    above: @Composable RowScope.(HazeState?) -> Unit = {},
+    under: Boolean = false, inset: Dp = 56.dp, topPad: Dp = 6.dp, bg: Color = MaterialTheme.colorScheme.background,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val b = rememberGraphicsLayer()
+    val b = rememberHazeState()
     Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().backdropSource(b).background(bg).statusBarsPadding().padding(top = inset), content = content)
+        Column(Modifier.fillMaxSize().hazeSource(b, inputSharing = HazeInputSharing.Auto).background(bg)
+            .then(if (under) Modifier else Modifier.statusBarsPadding().padding(top = inset)), content = content)
         Row(Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth().padding(16.dp, topPad),
-            Arrangement.SpaceBetween) { top(b) }
+            Arrangement.SpaceBetween) { top(if (under) b else null) } // live glass only when content scrolls behind
         Column(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().imePadding().fillMaxWidth()
             .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), Arrangement.spacedBy(12.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { above(b) }
@@ -260,20 +252,21 @@ fun Page(
 }
 
 @Composable
-fun GlassBox(b: GraphicsLayer, mod: Modifier, onClick: (() -> Unit)? = null, content: @Composable RowScope.() -> Unit) =
-    Row(mod.liquidGlass(b).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+fun GlassBox(b: HazeState?, mod: Modifier, onClick: (() -> Unit)? = null, content: @Composable RowScope.() -> Unit) {
+    val glass = if (b == null) mod.glassFill(MaterialTheme.colorScheme.surface) else mod.liquidGlass(b)
+    Row(glass.then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
         Arrangement.SpaceEvenly, Alignment.CenterVertically, content)
+}
 
 @Composable
-fun GlassBtn(b: GraphicsLayer, icon: String, size: Dp = 44.dp, tint: Color = ink, onClick: () -> Unit) =
+fun GlassBtn(b: HazeState?, icon: String, size: Dp = 44.dp, tint: Color = ink, onClick: () -> Unit) =
     GlassBox(b, Modifier.size(size), onClick) { Ico(icon, tint) }
 
 @Composable
 fun Ico(name: String, tint: Color = ink, size: Dp = 22.dp) {
     val vector = remember(name) {
-        ImageVector.Builder(defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
-            .addPath(addPathNodes(PATHS.getValue(name)), stroke = SolidColor(Color.Black), strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round).build()
+        ImageVector.Builder(defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 56f, viewportHeight = 56f)
+            .addPath(addPathNodes(PATHS.getValue(name)), fill = SolidColor(Color.Black)).build()
     }
     Icon(vector, name, Modifier.size(size), tint)
 }
