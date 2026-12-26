@@ -10,6 +10,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.*
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -35,6 +40,19 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.*
 import androidx.navigation.navArgument
+import androidx.activity.compose.BackHandler
+import androidx.activity.viewModels
+import android.content.Intent
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.foundation.interaction.MutableInteractionSource
 
 private val Blue = Color(0xFF0A7AFF)
 private val Inter = FontFamily(
@@ -53,13 +71,28 @@ private val soft: Color @Composable get() = if (isSystemInDarkTheme()) Color(0xF
 private val LocalBarHeight = compositionLocalOf { 0.dp }
 
 class MainActivity : ComponentActivity() {
+    private val vm: MailViewModel by viewModels()
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.data?.let(vm::handleRedirect) // the browser returning from sign-in
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) intent.data?.let(vm::handleRedirect)
+        Sync.schedule(this)
         setContent {
             val colors = if (isSystemInDarkTheme()) darkColorScheme(primary = Blue, background = Color.Black, surface = Color.Black)
             else lightColorScheme(primary = Blue, background = Color.White, surface = Color.White, onSurface = Color(0xFF0B0B0D))
-            MaterialTheme(colors) { Surface { App() } }
+            val view = LocalView.current
+            // redraw everything on return, so no stale or blank frame stays until touched
+            LifecycleResumeEffect(Unit) {
+                view.post { view.rootView.invalidate() }
+                onPauseOrDispose {}
+            }
+            MaterialTheme(colors) { Surface { App(vm) } }
         }
     }
 }
@@ -68,6 +101,18 @@ class MainActivity : ComponentActivity() {
 fun App(vm: MailViewModel = viewModel()) {
     val nav = rememberNavController()
     val mail by vm.mail.collectAsStateWithLifecycle()
+    val accounts by vm.accounts.collectAsStateWithLifecycle()
+    val current by vm.current.collectAsStateWithLifecycle()
+    val status by vm.status.collectAsStateWithLifecycle()
+    val progress by Sync.progress.collectAsStateWithLifecycle()
+    val signedIn = current != null
+    fun write() = nav.navigate(if (signedIn) "compose" else "account")
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner, current?.email) { // once a minute while the app is on screen
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) { vm.refresh(); delay(60_000) }
+        }
+    }
     var folder by rememberSaveable { mutableStateOf(Folder.Inbox) }
     var category by rememberSaveable { mutableStateOf(Category.Primary) }
     fun open(m: Mail) = nav.navigate(if (m.folder == Folder.Drafts) "compose?id=${m.id}" else "message/${m.id}")
@@ -77,47 +122,103 @@ fun App(vm: MailViewModel = viewModel()) {
             var unreadOnly by rememberSaveable { mutableStateOf(false) }
             var selected by rememberSaveable { mutableStateOf<Set<Int>?>(null) }
             val positions = rememberSaveableStateHolder()
-            var boxes by remember { mutableStateOf(false) }
-            var more by remember { mutableStateOf(false) }
             val shown = remember(mail, folder, category, unreadOnly) {
-                mail.filter { it.folder == folder && (folder == Folder.Drafts || it.category == category) && (!unreadOnly || it.unread) }
+                mail.filter {
+                    val inView = when {
+                        folder != Folder.Inbox -> it.isIn(folder)
+                        category == Category.Spam -> it.folder == Folder.Spam
+                        else -> it.folder == Folder.Inbox && (category == Category.All || it.category == category)
+                    }
+                    inView && (!unreadOnly || it.unread)
+                }
             }
-            fun moveSelected(to: Folder) { selected?.let { vm.moveAll(it, to) }; selected = null }
-            Page(top = { b ->
-                Box {
-                    GlassBtn(b, "back") { boxes = true }
-                    DropdownMenu(boxes, { boxes = false }) {
-                        Folder.entries.forEach { f -> Item(f.name) { folder = f; selected = null; boxes = false } }
+            val ids = selected.orEmpty()
+            fun finish(action: (Set<Int>) -> Unit) { if (ids.isNotEmpty()) { action(ids); selected = null } }
+            var confirmRead by rememberSaveable { mutableStateOf(false) }
+            var drawer by rememberSaveable { mutableStateOf(false) }
+            var chipsPx by rememberSaveable { mutableIntStateOf(0) }
+            val chipsHeight = with(LocalDensity.current) { chipsPx.toDp() }
+            Page(overlay = { b ->
+                SideDrawer(b, drawer, { drawer = false }, chipsHeight,
+                    if (!signedIn) listOf(MenuItem("Sign in / Add account", "user", Blue) { nav.navigate("account") })
+                    else accounts.map { a -> MenuItem(a.email, "user", Blue, a.email == current?.email) { selected = null; vm.switchTo(a) } } +
+                        MenuItem("Add account", "compose", Blue) { nav.navigate("account") } +
+                        MenuItem("Select Messages", "select", Blue) { selected = emptySet() } +
+                        MenuItem("Refresh", "envelope", Blue) { vm.refresh() } +
+                        MenuItem("Sign out", "close", Color(0xFFFF3B30)) { selected = null; vm.signOut() })
+                if (confirmRead) ConfirmDialog(b, "Mark All As Read?", { confirmRead = false }) {
+                    vm.readAll(shown.mapTo(HashSet()) { it.id })
+                    confirmRead = false
+                }
+            }, top = { b ->
+                GlassBtn(b, if (selected == null) "menu" else "close") { if (selected == null) drawer = true else selected = null }
+                GlassBox(b, Modifier.weight(1f).padding(horizontal = 8.dp).height(52.dp), { nav.navigate("search") }) {
+                    Row(Modifier.weight(1f), Arrangement.Center, Alignment.CenterVertically) {
+                        Ico("search", Gray, 18.dp)
+                        T("Search Mail", 15, color = Gray, mod = Modifier.padding(start = 8.dp))
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                    GlassBox(b, Modifier.height(44.dp), { selected = if (selected == null) emptySet() else null }) {
-                        T(if (selected == null) "Select" else "Done", 15, mod = Modifier.padding(horizontal = 14.dp))
-                    }
-                    Box {
-                        GlassBtn(b, "more") { more = true }
-                        DropdownMenu(more, { more = false }) { Item("Mark all as read") { vm.readAll(shown.mapTo(HashSet()) { it.id }); more = false } }
-                    }
-                }
+                GlassBtn(b, "readall") { confirmRead = true }
             }, bar = { b ->
+                GlassBtn(b, "filter", 48.dp, if (unreadOnly) Blue else ink) {
+                    unreadOnly = !unreadOnly
+                    selected = selected?.let { emptySet() }
+                }
+                GlassBox(b, Modifier.weight(1f).padding(horizontal = 10.dp).height(48.dp),
+                    if (selected == null) ({ write(); Unit }) else null) {
+                    T(if (selected == null) "New Message" else "${ids.size} mail selected", 15, Semi)
+                }
                 if (selected == null) {
-                    GlassBtn(b, "filter", 48.dp, if (unreadOnly) Blue else ink) { unreadOnly = !unreadOnly }
-                    GlassBox(b, Modifier.weight(1f).padding(horizontal = 10.dp).height(48.dp), { nav.navigate("compose") }) { T("New Message", 15, Semi) }
-                    GlassBtn(b, "compose", 48.dp) { nav.navigate("compose") }
+                    GlassBtn(b, "compose", 48.dp) { write() }
                 } else {
-                    GlassBtn(b, "trash", 48.dp) { moveSelected(Folder.Trash) }
-                    T("${selected?.size} selected", 15, Semi)
-                    GlassBtn(b, "folder", 48.dp) { moveSelected(Folder.Archive) }
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GlassBtn(b, "star", 48.dp, frost = 0.1f) {
+                            finish { set -> vm.starAll(set, !mail.filter { it.id in set }.all { it.starred }) }
+                        }
+                        GlassBtn(b, "important", 48.dp, frost = 0.1f) {
+                            finish { set -> vm.importantAll(set, !mail.filter { it.id in set }.all { it.important }) }
+                        }
+                        GlassBtn(b, "archive", 48.dp, frost = 0.1f) { finish { vm.moveAll(it, Folder.Archive) } }
+                        GlassBtn(b, "readall", 48.dp, frost = 0.1f) { finish { vm.readAll(it) } }
+                        GlassBtn(b, "trash", 48.dp, frost = 0.1f) { finish { vm.moveAll(it, Folder.Trash) } }
+                    }
                 }
             }) {
-                Column(Modifier.padding(horizontal = 16.dp)) {
-                    T(folder.name, 34, Bold)
-                    val unread = remember(mail, folder) { mail.count { it.folder == folder && it.unread } }
-                    T("$unread Unread", 15, color = Gray)
+                Column(Modifier.onSizeChanged { chipsPx = it.height }) {
+                    if (!signedIn) Unit
+                    else Pills(folder, category,
+                        onFolder = { folder = it; selected = selected?.let { emptySet() } },
+                        onCategory = { folder = Folder.Inbox; category = it; selected = selected?.let { emptySet() } },
+                    )
                 }
-                Pills(category) { category = it; selected = selected?.let { emptySet() } }
-                val list = Modifier.weight(1f)
-                positions.SaveableStateProvider("$folder/$category/$unreadOnly") {
+                // a swipe to the right over the messages opens the menu; vertical scrolling is unaffected
+                val list = Modifier.weight(1f).pointerInput(Unit) {
+                    var dragged = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { dragged = 0f },
+                        onDragEnd = { if (dragged > 60.dp.toPx()) drawer = true },
+                    ) { _, amount -> dragged += amount }
+                }
+                val p = progress
+                if (signedIn && p != null) Column(Modifier.padding(16.dp, 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (p.big && p.total > 0) {
+                        T("${p.label}: ${p.done} of ${p.total} (${p.done * 100L / p.total}%), ${p.total - p.done} left", 13, color = Gray)
+                        LinearProgressIndicator({ p.done.toFloat() / p.total }, Modifier.fillMaxWidth())
+                    } else {
+                        T("Syncing…", 13, color = Gray)
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
+                else status?.let { T(it, 13, color = Gray, mod = Modifier.padding(16.dp, 4.dp)) }
+                if (!signedIn) Column(list.fillMaxWidth(), Arrangement.Center, Alignment.CenterHorizontally) {
+                    Ico("envelope", Gray, 56.dp)
+                    T("No account yet", 20, Bold, mod = Modifier.padding(top = 12.dp))
+                    T("Add your email to see your messages.", 14, color = Gray, mod = Modifier.padding(8.dp))
+                    Box(Modifier.padding(top = 8.dp).glassFill(Blue).clickable { nav.navigate("account") }.height(48.dp).padding(horizontal = 28.dp), Alignment.Center) {
+                        T("Sign in / Add account", 16, Semi, Color.White)
+                    }
+                }
+                else positions.SaveableStateProvider("$folder/$category/$unreadOnly") {
                     MailList(shown, selected, list) { m ->
                         val s = selected
                         if (s == null) open(m) else selected = if (m.id in s) s - m.id else s + m.id
@@ -133,43 +234,49 @@ fun App(vm: MailViewModel = viewModel()) {
                 siblings.getOrNull(siblings.indexOf(m) + by)?.let { nav.navigate("message/${it.id}") { popUpTo("inbox") } }
             }
             LaunchedEffect(m.id) { vm.read(m.id) }
-            Page(top = { b ->
+            val full by produceState<String?>(null, m.id) { value = vm.body(m.id) }
+            val html = remember(full) { full?.let(::isHtml) }
+            fun moveAndClose(to: Folder) { vm.move(m.id, to); nav.popBackStack() }
+            Page(overlay = { b ->
+                GlassMenu(b, menu, { menu = false }, Alignment.BottomStart, listOf(
+                    MenuItem("Archive", "archive", Color(Folder.Archive.color)) { moveAndClose(Folder.Archive) },
+                    MenuItem("Move to Inbox", "tray", Blue) { vm.move(m.id, Folder.Inbox) },
+                    MenuItem("Snooze", "clock", Color(Folder.Snoozed.color)) { moveAndClose(Folder.Snoozed) },
+                    MenuItem("Report spam", "spam", Color(Folder.Spam.color)) { moveAndClose(Folder.Spam) },
+                    MenuItem(if (m.starred) "Unstar" else "Star", "star", Color(Folder.Starred.color)) { vm.star(m.id) },
+                    MenuItem(if (m.important) "Not important" else "Mark important", "important", Color(Folder.Important.color)) { vm.important(m.id) },
+                    MenuItem("Mark as unread", "envelope", Blue) { vm.unread(m.id); nav.popBackStack() },
+                ))
+            }, top = { b ->
                 GlassBtn(b, "back") { nav.popBackStack() }
                 GlassBox(b, Modifier.size(100.dp, 44.dp)) {
                     IconButton({ step(-1) }) { Ico("up") }
                     IconButton({ step(1) }) { Ico("down") }
                 }
             }, bar = { b ->
-                GlassBox(b, Modifier.size(180.dp, 48.dp)) {
-                    IconButton({ vm.move(m.id, Folder.Trash); nav.popBackStack() }) { Ico("trash") }
-                    Box {
-                        IconButton({ menu = true }) { Ico("folder") }
-                        DropdownMenu(menu, { menu = false }) {
-                            Item("Archive") { vm.move(m.id, Folder.Archive); menu = false; nav.popBackStack() }
-                            Item("Move to Inbox") { vm.move(m.id, Folder.Inbox); menu = false }
-                            Item(if (m.starred) "Unstar" else "Star") { vm.star(m.id); menu = false }
-                        }
-                    }
+                GlassBox(b, Modifier.size(220.dp, 48.dp)) {
+                    IconButton({ moveAndClose(Folder.Trash) }) { Ico("trash") }
+                    IconButton({ menu = true }) { Ico("archive") }
                     IconButton({ nav.navigate("compose?reply=${m.id}") }) { Ico("reply") }
+                    IconButton({ nav.navigate("compose?fwd=${m.id}") }) { Ico("fwd") }
                 }
                 GlassBtn(b, "compose", 48.dp) { nav.navigate("compose") }
-            }, above = { b ->
-                listOf("Reply" to "reply", "Forward" to "fwd").forEach { (label, arg) ->
-                    GlassBox(b, Modifier.height(44.dp), { nav.navigate("compose?$arg=${m.id}") }) {
-                        T(label, 14, Semi, mod = Modifier.padding(horizontal = 22.dp))
-                    }
-                }
-            }, under = true) {
+            }, under = html == false, capture = html == false) {
                 val barHeight = LocalBarHeight.current
-                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding().padding(top = 56.dp).padding(20.dp, 12.dp).padding(bottom = barHeight),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                // HTML mail scrolls inside its own view between the buttons; text mail scrolls under the glass
+                val frame = if (html == false) Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding().padding(top = 56.dp)
+                    else Modifier.fillMaxSize()
+                Column(frame.padding(20.dp, 12.dp).padding(bottom = barHeight), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Avatar(m, Modifier)
                         T(m.from, 16, Semi, mod = Modifier.weight(1f).padding(start = 12.dp))
                         T(m.time, 13, color = Gray)
                     }
                     T(m.subject, 18, Bold)
-                    T(m.body, 16)
+                    val text = full
+                    if (text == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else if (html == true) HtmlBody(text, Modifier.weight(1f))
+                    else PlainBody(text, ink)
                 }
             }
         }
@@ -181,9 +288,10 @@ fun App(vm: MailViewModel = viewModel()) {
                 if (query.isNotEmpty()) delay(200)
                 applied = query
             }
-            val hits = remember(mail, applied, filter) {
+            val deep by produceState(emptySet<Int>(), applied, mail.size) { value = if (applied.length < 2) emptySet() else vm.searchBodies(applied) }
+            val hits = remember(mail, applied, filter, deep) {
                 mail.filter {
-                    "${it.from} ${it.subject} ${it.body}".contains(applied, true) &&
+                    ("${it.from} ${it.subject} ${it.text}".contains(applied, true) || it.id in deep) &&
                             (filter != "Unread" || it.unread) && (filter != "Starred" || it.starred)
                 }
             }
@@ -213,34 +321,47 @@ fun App(vm: MailViewModel = viewModel()) {
                     T("My Mailboxes", 15, Bold, mod = Modifier.padding(top = 12.dp))
                     Folder.entries.chunked(2).forEach { row ->
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            row.forEach { f -> Tile("folder", f.name, Modifier.weight(1f)) { folder = f; nav.popBackStack() } }
+                            row.forEach { f -> Tile(f.icon, f.label, Modifier.weight(1f)) { folder = f; nav.popBackStack() } }
                         }
                     }
                 }
             }
         }
+        composable("account") { AccountScreen(vm) { nav.popBackStack("inbox", false) } }
         composable("compose?id={id}&reply={reply}&fwd={fwd}",
             listOf("id", "reply", "fwd").map { navArgument(it) { nullable = true } }) { entry ->
             fun find(key: String) = mail.firstOrNull { it.id == entry.arguments?.getString(key)?.toIntOrNull() }
             val id = entry.arguments?.getString("id")?.toIntOrNull()
             val draft = find("id"); val reply = find("reply"); val fwd = find("fwd")
-            var to by rememberSaveable { mutableStateOf(draft?.to ?: reply?.from ?: "") }
+            var to by rememberSaveable { mutableStateOf(draft?.to ?: reply?.address ?: "") }
             var subject by rememberSaveable { mutableStateOf(draft?.subject ?: reply?.let { "Re: ${it.subject}" } ?: fwd?.let { "Fwd: ${it.subject}" } ?: "") }
-            var body by rememberSaveable { mutableStateOf(draft?.body ?: fwd?.body ?: "") }
+            var body by rememberSaveable { mutableStateOf("") }
+            var loaded by rememberSaveable { mutableStateOf(false) }
+            LaunchedEffect(draft?.id, fwd?.id) {
+                val source = draft ?: fwd
+                if (!loaded && source != null) {
+                    body = plainText(vm.body(source.id))
+                    loaded = true
+                }
+            }
             val context = LocalContext.current
             Page(top = { b ->
                 GlassBtn(b, "close") { nav.popBackStack() }
                 val ready = "$to$subject$body".isNotBlank()
                 Box(Modifier.size(44.dp).glassFill(Blue.copy(alpha = if (ready) 1f else 0.45f)).clickable(enabled = ready) {
-                    vm.saveDraft(id, to, subject, body)
-                    Toast.makeText(context, "Sending needs an account. Saved to Drafts.", Toast.LENGTH_LONG).show()
-                    nav.popBackStack()
+                    if (!signedIn) nav.navigate("account")
+                    else vm.send(to, subject, body) {
+                        id?.let { vm.move(it, Folder.Trash) }
+                        Toast.makeText(context, "Sent", Toast.LENGTH_SHORT).show()
+                        nav.popBackStack()
+                    }
                 }, Alignment.Center) { Ico("send", Color.White) }
             }, inset = 0.dp, topPad = 16.dp, bg = soft) {
                 Column(Modifier.padding(top = 4.dp).fillMaxSize().clip(RoundedCornerShape(topStart = 34.dp, topEnd = 34.dp))
                     .background(MaterialTheme.colorScheme.surface).imePadding()) {
                     Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 7.dp).size(36.dp, 5.dp).clip(CircleShape).background(Gray))
                     Box(Modifier.fillMaxWidth().height(44.dp), Alignment.Center) { T("New Message", 16, Bold) }
+                    status?.let { T(it, 13, color = Color(0xFFFF3B30), mod = Modifier.padding(horizontal = 20.dp)) }
                     Column(Modifier.padding(20.dp, 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Input(to, "To:", { to = it }, Modifier.fillMaxWidth())
                         HorizontalDivider()
@@ -258,38 +379,40 @@ fun App(vm: MailViewModel = viewModel()) {
 @Composable
 fun Page(
     top: @Composable RowScope.(LayerBackdrop?) -> Unit = {}, bar: @Composable RowScope.(LayerBackdrop?) -> Unit = {},
-    above: @Composable RowScope.(LayerBackdrop?) -> Unit = {},
-    under: Boolean = false, inset: Dp = 56.dp, topPad: Dp = 6.dp, bg: Color = MaterialTheme.colorScheme.background,
+    overlay: @Composable BoxScope.(LayerBackdrop) -> Unit = {},
+    under: Boolean = false, capture: Boolean = true, inset: Dp = 56.dp, topPad: Dp = 6.dp, bg: Color = MaterialTheme.colorScheme.background,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val b = rememberLayerBackdrop()
     var barPx by rememberSaveable { mutableIntStateOf(0) }
     val barHeight = with(LocalDensity.current) { barPx.toDp() }
     Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().layerBackdrop(b).background(bg)
+        // a WebView must stay out of the captured layer, or drawing the glass crashes the app
+        if (!capture) Box(Modifier.matchParentSize().layerBackdrop(b).background(bg))
+        Column(Modifier.fillMaxSize().then(if (capture) Modifier.layerBackdrop(b).background(bg) else Modifier)
             .then(if (under) Modifier else Modifier.statusBarsPadding().padding(top = inset))) {
             CompositionLocalProvider(LocalBarHeight provides barHeight) { content() }
         }
         Row(Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth().padding(16.dp, topPad),
-            Arrangement.SpaceBetween) { top(if (under) b else null) } // live glass only when content scrolls behind
+            Arrangement.SpaceBetween, Alignment.CenterVertically) { top(b) }
         Column(Modifier.align(Alignment.BottomCenter).onSizeChanged { barPx = it.height }.navigationBarsPadding().imePadding().fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), Arrangement.spacedBy(12.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { above(b) }
-            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) { bar(b) }
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp)) {
+            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.Bottom) { bar(b) }
         }
+        CompositionLocalProvider(LocalBarHeight provides barHeight) { overlay(b) } // drawn last, outside the recorded layer, so menus can blur it
     }
 }
 
 @Composable
-fun GlassBox(b: LayerBackdrop?, mod: Modifier, onClick: (() -> Unit)? = null, content: @Composable RowScope.() -> Unit) {
-    val glass = if (b == null) mod.glassFill(MaterialTheme.colorScheme.surface) else mod.liquidGlass(b)
+fun GlassBox(b: LayerBackdrop?, mod: Modifier, onClick: (() -> Unit)? = null, frost: Float? = null, content: @Composable RowScope.() -> Unit) {
+    val glass = if (b == null) mod.glassFill(MaterialTheme.colorScheme.surface) else mod.liquidGlass(b, frost = frost)
     Row(glass.then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
         Arrangement.SpaceEvenly, Alignment.CenterVertically, content)
 }
 
 @Composable
-fun GlassBtn(b: LayerBackdrop?, icon: String, size: Dp = 44.dp, tint: Color = ink, onClick: () -> Unit) =
-    GlassBox(b, Modifier.size(size), onClick) { Ico(icon, tint) }
+fun GlassBtn(b: LayerBackdrop?, icon: String, size: Dp = 44.dp, tint: Color = ink, frost: Float? = null, onClick: () -> Unit) =
+    GlassBox(b, Modifier.size(size), onClick, frost) { Ico(icon, tint) }
 
 @Composable
 fun Ico(name: String, tint: Color = ink, size: Dp = 22.dp) {
@@ -305,24 +428,101 @@ fun T(text: String, size: Int, weight: FontWeight = FontWeight.Normal, color: Co
     Text(text, modifier = mod, color = color, fontSize = size.sp, fontWeight = weight, fontFamily = Inter, letterSpacing = 0.sp,
         lineHeight = (size * 1.3f).sp, maxLines = lines, overflow = TextOverflow.Ellipsis)
 
+/** Centred glass popup with a red Cancel and a green Yes. */
 @Composable
-fun Item(label: String, onClick: () -> Unit) = DropdownMenuItem(text = { Text(label, fontFamily = Inter) }, onClick = onClick)
+fun BoxScope.ConfirmDialog(b: LayerBackdrop, title: String, onCancel: () -> Unit, onYes: () -> Unit) {
+    BackHandler(onBack = onCancel)
+    Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.25f))
+        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = onCancel))
+    Column(
+        Modifier.align(Alignment.Center).padding(32.dp).width(300.dp).liquidGlass(b, corner = 30.dp, frost = 0.6f)
+            .clickable(remember { MutableInteractionSource() }, indication = null) {} // taps inside must not dismiss
+            .padding(20.dp),
+        Arrangement.spacedBy(18.dp), Alignment.CenterHorizontally,
+    ) {
+        T(title, 18, Semi)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            listOf(Triple("Cancel", Color(0xFFFF3B30), onCancel), Triple("Yes", Color(0xFF34C759), onYes)).forEach { (label, color, action) ->
+                Box(Modifier.weight(1f).liquidGlass(b, corner = 22.dp, color = color).clickable(onClick = action).height(44.dp), Alignment.Center) {
+                    T(label, 16, Semi, color)
+                }
+            }
+        }
+    }
+}
+
+/** Glass menu that slides in from the left, between the chip rows and the bottom buttons. */
+@Composable
+fun BoxScope.SideDrawer(b: LayerBackdrop, open: Boolean, onDismiss: () -> Unit, chipsHeight: Dp, items: List<MenuItem>) {
+    BackHandler(enabled = open, onBack = onDismiss)
+    if (open) Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, indication = null, onClick = onDismiss))
+    Box(
+        Modifier.matchParentSize().statusBarsPadding().padding(top = 56.dp + chipsHeight, bottom = LocalBarHeight.current),
+        Alignment.Center,
+    ) {
+        AnimatedVisibility(open, enter = slideInHorizontally { -it * 2 }, exit = slideOutHorizontally { -it * 2 }) {
+            Column(
+                Modifier.fillMaxWidth(0.72f).liquidGlass(b, corner = 28.dp, frost = 0.2f)
+                    .verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+            ) {
+                items.forEachIndexed { index, item ->
+                    if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = Gray.copy(alpha = 0.35f))
+                    Row(Modifier.fillMaxWidth().clickable { onDismiss(); item.onClick() }.padding(horizontal = 18.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Ico(item.icon, item.color, 20.dp)
+                        T(item.label, 15, if (item.checked) Semi else FontWeight.Normal, mod = Modifier.weight(1f).padding(start = 14.dp))
+                        if (item.checked) T("✓", 15, Semi, Blue)
+                    }
+                }
+            }
+        }
+    }
+}
+
+class MenuItem(val label: String, val icon: String, val color: Color, val checked: Boolean = false, val onClick: () -> Unit)
+
+/** Glass replacement for Material's DropdownMenu. It lives in the page, not a popup window, so it can sample the content. */
+@Composable
+fun BoxScope.GlassMenu(b: LayerBackdrop, open: Boolean, onDismiss: () -> Unit, at: Alignment, items: List<MenuItem>) {
+    if (!open) return
+    BackHandler(onBack = onDismiss)
+    Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, indication = null, onClick = onDismiss))
+    val atTop = at == Alignment.TopStart || at == Alignment.TopEnd
+    Column(
+        Modifier.align(at).statusBarsPadding().navigationBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, top = if (atTop) 56.dp else 16.dp, bottom = if (atTop) 16.dp else 80.dp)
+            .width(240.dp).liquidGlass(b, corner = 26.dp, frost = 0.6f)
+            .verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+    ) {
+        items.forEach { item ->
+            Row(Modifier.fillMaxWidth().clickable { onDismiss(); item.onClick() }.padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Ico(item.icon, item.color, 20.dp)
+                T(item.label, 15, if (item.checked) Semi else FontWeight.Normal, mod = Modifier.weight(1f).padding(start = 14.dp))
+                if (item.checked) T("✓", 15, Semi, Blue)
+            }
+        }
+    }
+}
 
 @Composable
-fun Input(value: String, hint: String, onChange: (String) -> Unit, mod: Modifier, single: Boolean = true) =
-    BasicTextField(value, onChange, mod, singleLine = single, textStyle = TextStyle(color = ink, fontSize = 15.sp, fontFamily = Inter),
+fun Input(value: String, hint: String, onChange: (String) -> Unit, mod: Modifier, single: Boolean = true,
+          keyboard: KeyboardOptions = KeyboardOptions.Default, visual: VisualTransformation = VisualTransformation.None) =
+    BasicTextField(value, onChange, mod, singleLine = single, keyboardOptions = keyboard, visualTransformation = visual, textStyle = TextStyle(color = ink, fontSize = 15.sp, fontFamily = Inter),
         cursorBrush = SolidColor(Blue), decorationBox = { inner -> Box { if (value.isEmpty()) T(hint, 15, color = Gray); inner() } })
 
 @Composable
-fun Pills(selected: Category, onSelect: (Category) -> Unit) =
+fun Pills(folder: Folder, category: Category, onFolder: (Folder) -> Unit, onCategory: (Category) -> Unit) =
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 10.dp), Arrangement.spacedBy(8.dp)) {
-        Category.entries.forEach { c ->
-            val fg = if (c == selected) Color.White else ink
-            val icon = when (c) { Category.Primary -> "user"; Category.Transactions -> "folder"; Category.Updates -> "mail" }
-            Row(Modifier.glassFill(if (c == selected) Blue else soft).clickable { onSelect(c) }
+        @Composable
+        fun chip(label: String, icon: String, color: Color, on: Boolean, onClick: () -> Unit) =
+            Row(Modifier.glassFill(if (on) color else soft).clickable(onClick = onClick)
                 .height(34.dp).padding(horizontal = 14.dp), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
-                Ico(icon, fg, 16.dp); T(c.name, 13, Semi, fg)
+                Ico(icon, if (on) Color.White else color, 16.dp); T(label, 13, Semi, if (on) Color.White else ink)
             }
+        Category.entries.forEach { c -> chip(c.name, c.icon, Color(c.color), folder == Folder.Inbox && c == category) { onCategory(c) } }
+        listOf(Folder.Starred, Folder.Snoozed, Folder.Important, Folder.Sent, Folder.Scheduled, Folder.Drafts, Folder.Archive, Folder.Trash).forEach { f ->
+            chip(if (f == Folder.Archive) "Archive" else f.label, f.icon, Color(f.color), f == folder) { onFolder(f) }
         }
     }
 
@@ -333,8 +533,18 @@ fun Avatar(m: Mail, mod: Modifier, checked: Boolean = false) {
         Brush.verticalGradient(listOf(lerp(c, Color.White, 0.32f), lerp(c, Color.Black, 0.1f)))
     }
     val initials = remember(m.from) { m.from.split(" ").take(2).joinToString("") { it.take(1).uppercase() } }
-    Box(mod.size(42.dp).clip(CircleShape).background(brush), Alignment.Center) {
-        T(if (checked) "✓" else initials, 16, Semi, Color.White)
+    val context = LocalContext.current
+    // only rows on screen are composed, so pictures load as they come into view
+    val picture by key(m.address) {
+        produceState(Avatars.cached(m.address)) {
+            // never fetch anything on behalf of spam: it would tell the sender the address is live
+            value = if (m.folder == Folder.Spam) null else Avatars.load(context.applicationContext, m.address)
+        }
+    }
+    val image = picture?.takeUnless { checked }
+    Box(mod.size(42.dp).clip(CircleShape).background(if (image == null) brush else SolidColor(Color.White)), Alignment.Center) {
+        if (image == null) T(if (checked) "✓" else initials, 16, Semi, Color.White)
+        else Image(image.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
     }
 }
 
@@ -355,11 +565,11 @@ fun MailList(
 
 @Composable
 private fun MailRow(m: Mail, checked: Boolean, onClick: () -> Unit) {
-    val preview = remember(m.body) { m.body.take(200).replace("\n", " ") }
+    val preview = remember(m.body) { m.text.take(200).replace("\n", " ") }
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(end = 16.dp)) {
-        Box(Modifier.width(76.dp)) {
-            if (m.unread) Box(Modifier.offset(7.dp, 27.dp).size(9.dp).clip(CircleShape).background(Blue))
-            Avatar(m, Modifier.offset(22.dp, 11.dp), checked)
+        Box(Modifier.width(70.dp)) {
+            if (m.unread) Box(Modifier.offset(4.dp, 28.dp).size(8.dp).clip(CircleShape).background(Blue))
+            Avatar(m, Modifier.offset(16.dp, 11.dp), checked)
         }
         Column(Modifier.heightIn(min = 64.dp).padding(vertical = 9.dp)) {
             Row {
@@ -370,7 +580,7 @@ private fun MailRow(m: Mail, checked: Boolean, onClick: () -> Unit) {
             T(preview, 13, color = Gray, lines = 2)
         }
     }
-    HorizontalDivider(Modifier.padding(start = 76.dp), thickness = 0.5.dp)
+    HorizontalDivider(Modifier.padding(start = 70.dp), thickness = 0.5.dp)
 }
 
 @Composable

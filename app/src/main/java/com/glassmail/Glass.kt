@@ -28,20 +28,21 @@ private val Capsule = RoundedCornerShape(50)
 
 /** Live glass (Kyant Backdrop), for controls with scrolling content behind them. */
 @Composable
-fun Modifier.liquidGlass(backdrop: Backdrop): Modifier {
-    val tint = if (isSystemInDarkTheme()) Color.Black.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.28f)
+fun Modifier.liquidGlass(backdrop: Backdrop, corner: Dp? = null, frost: Float? = null, color: Color? = null): Modifier {
+    val tint = color?.copy(alpha = 0.18f) ?: if (isSystemInDarkTheme()) Color.Black.copy(alpha = frost ?: 0.22f) else Color.White.copy(alpha = frost ?: 0.28f)
+    val outline = if (corner == null) Capsule else RoundedCornerShape(corner)
     return drawBackdrop(
         backdrop = backdrop,
-        shape = { Capsule },
+        shape = { outline },
         effects = {
             vibrancy()
-            blur(8.dp.toPx())                  // frost: lower is clearer and cheaper
+            blur((if (corner == null) 8.dp else 20.dp).toPx()) // menus are frostier so text stays readable
             lens(12.dp.toPx(), 24.dp.toPx())   // curved edge refraction (Android 13+)
         },
         highlight = null,                      // no bright border
         shadow = { BackdropShadow(radius = 24.dp, color = Color.Black.copy(alpha = 0.14f)) },
         onDrawSurface = { drawRect(tint) },
-    ).clip(Capsule).glassRim()
+    ).clip(outline).glassRim(corner)
 }
 
 /** Soft shadow with no white fill, so no pale fringe around the edge. */

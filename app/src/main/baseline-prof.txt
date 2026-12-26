@@ -1,0 +1,4 @@
+HSPLcom/glassmail/**->**(**)**
+Lcom/glassmail/**;
+HSPLcom/kyant/backdrop/**->**(**)**
+Lcom/kyant/backdrop/**;
