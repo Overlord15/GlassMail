@@ -157,24 +157,38 @@ class MailViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
-    fun refresh() {
+    /** True while a pull or menu refresh is running. */
+    val pulling = MutableStateFlow(false)
+
+    fun refresh(trigger: Trigger = Trigger.Foreground, view: Folder = Folder.Inbox) {
         val a = current.value ?: return
-        if (loading?.isActive == true) return
+        val manual = trigger == Trigger.Manual
+        val running = loading?.takeIf { it.isActive }
+        if (running != null && (!manual || pulling.value)) return
+        if (manual) pulling.value = true
         loading = viewModelScope.launch {
             try {
+                running?.join() // never two syncs at once
                 reload() // saved mail appears first, with or without a connection
-                Sync.run(getApplication(), a)
+                Sync.run(getApplication(), a, trigger, view)
                 reload()
                 lastSync = System.currentTimeMillis()
                 status.value = null
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                status.value = "Offline. Showing saved mail" + if (lastSync > 0) ", last synced ${timeLabel(lastSync)}." else "."
+                if (trigger != Trigger.Poll) status.value = "Offline. Showing saved mail" + if (lastSync > 0) ", last synced ${timeLabel(lastSync)}." else "."
             } catch (e: Exception) {
-                status.value = "Couldn't sync: ${e.message}"
+                if (trigger != Trigger.Poll) status.value = "Couldn't sync: ${e.message}"
+            } finally {
+                if (manual) pulling.value = false
             }
         }
+    }
+
+    fun pause(email: String?) {
+        if (email == null) return
+        viewModelScope.launch { Sync.pause(email) }
     }
 
     suspend fun body(id: Int): String = withContext(Dispatchers.IO) {

@@ -17,6 +17,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.layout.onSizeChanged
@@ -108,9 +109,16 @@ fun App(vm: MailViewModel = viewModel()) {
     val signedIn = current != null
     fun write() = nav.navigate(if (signedIn) "compose" else "account")
     val owner = LocalLifecycleOwner.current
-    LaunchedEffect(owner, current?.email) { // once a minute while the app is on screen
-        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) { vm.refresh(); delay(60_000) }
+    val pulling by vm.pulling.collectAsStateWithLifecycle()
+    LaunchedEffect(owner, current?.email) { // every 30 seconds while the app is on screen
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val email = current?.email
+            var trigger = Trigger.Foreground
+            try {
+                while (true) { vm.refresh(trigger); trigger = Trigger.Poll; delay(30_000) }
+            } finally {
+                vm.pause(email)
+            }
         }
     }
     var folder by rememberSaveable { mutableStateOf(Folder.Inbox) }
@@ -133,19 +141,22 @@ fun App(vm: MailViewModel = viewModel()) {
                 }
             }
             val ids = selected.orEmpty()
+            val pull = remember { Pull() }
+            val view = if (folder == Folder.Inbox && category == Category.Spam) Folder.Spam else folder
             fun finish(action: (Set<Int>) -> Unit) { if (ids.isNotEmpty()) { action(ids); selected = null } }
             var confirmRead by rememberSaveable { mutableStateOf(false) }
             var drawer by rememberSaveable { mutableStateOf(false) }
             var chipsPx by rememberSaveable { mutableIntStateOf(0) }
             val chipsHeight = with(LocalDensity.current) { chipsPx.toDp() }
             Page(overlay = { b ->
+                if (signedIn) PullIndicator(b, pull, pulling)
                 SideDrawer(b, drawer, { drawer = false }, chipsHeight,
                     if (!signedIn) listOf(MenuItem("Sign in / Add account", "user", Blue) { nav.navigate("account") })
                     else accounts.map { a -> MenuItem(a.email, "user", Blue, a.email == current?.email) { selected = null; vm.switchTo(a) } } +
-                        MenuItem("Add account", "compose", Blue) { nav.navigate("account") } +
-                        MenuItem("Select Messages", "select", Blue) { selected = emptySet() } +
-                        MenuItem("Refresh", "envelope", Blue) { vm.refresh() } +
-                        MenuItem("Sign out", "close", Color(0xFFFF3B30)) { selected = null; vm.signOut() })
+                            MenuItem("Add account", "compose", Blue) { nav.navigate("account") } +
+                            MenuItem("Select Messages", "select", Blue) { selected = emptySet() } +
+                            MenuItem("Refresh", "envelope", Blue) { vm.refresh(Trigger.Manual, view) } +
+                            MenuItem("Sign out", "close", Color(0xFFFF3B30)) { selected = null; vm.signOut() })
                 if (confirmRead) ConfirmDialog(b, "Mark All As Read?", { confirmRead = false }) {
                     vm.readAll(shown.mapTo(HashSet()) { it.id })
                     confirmRead = false
@@ -199,7 +210,7 @@ fun App(vm: MailViewModel = viewModel()) {
                         onDragEnd = { if (dragged > 60.dp.toPx()) drawer = true },
                     ) { _, amount -> dragged += amount }
                 }
-                val p = progress
+                val p = progress?.takeIf { it.account == current?.email && (it.big || mail.isEmpty()) }
                 if (signedIn && p != null) Column(Modifier.padding(16.dp, 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (p.big && p.total > 0) {
                         T("${p.label}: ${p.done} of ${p.total} (${p.done * 100L / p.total}%), ${p.total - p.done} left", 13, color = Gray)
@@ -219,7 +230,7 @@ fun App(vm: MailViewModel = viewModel()) {
                     }
                 }
                 else positions.SaveableStateProvider("$folder/$category/$unreadOnly") {
-                    MailList(shown, selected, list) { m ->
+                    MailList(shown, selected, list, pull = pull, refreshing = pulling, onRefresh = { vm.refresh(Trigger.Manual, view) }) { m ->
                         val s = selected
                         if (s == null) open(m) else selected = if (m.id in s) s - m.id else s + m.id
                     }
@@ -236,6 +247,7 @@ fun App(vm: MailViewModel = viewModel()) {
             LaunchedEffect(m.id) { vm.read(m.id) }
             val full by produceState<String?>(null, m.id) { value = vm.body(m.id) }
             val html = remember(full) { full?.let(::isHtml) }
+            val mirror = remember(m.id) { Mirror() }
             fun moveAndClose(to: Folder) { vm.move(m.id, to); nav.popBackStack() }
             Page(overlay = { b ->
                 GlassMenu(b, menu, { menu = false }, Alignment.BottomStart, listOf(
@@ -261,12 +273,12 @@ fun App(vm: MailViewModel = viewModel()) {
                     IconButton({ nav.navigate("compose?fwd=${m.id}") }) { Ico("fwd") }
                 }
                 GlassBtn(b, "compose", 48.dp) { nav.navigate("compose") }
-            }, under = html == false, capture = html == false) {
+            }, under = html == false, capture = html == false, barSide = 32.dp, behind = { if (html == true) MirrorLayer(mirror, Modifier.matchParentSize()) }) {
                 val barHeight = LocalBarHeight.current
-                // HTML mail scrolls inside its own view between the buttons; text mail scrolls under the glass
+                // HTML mail scrolls inside its own view, reaching under the floating buttons; text mail scrolls under the glass
                 val frame = if (html == false) Modifier.fillMaxSize().verticalScroll(rememberScrollState()).statusBarsPadding().padding(top = 56.dp)
-                    else Modifier.fillMaxSize()
-                Column(frame.padding(20.dp, 12.dp).padding(bottom = barHeight), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                else Modifier.fillMaxSize()
+                Column(frame.padding(start = 20.dp, end = 20.dp, top = 12.dp).padding(bottom = if (html == true) 0.dp else barHeight + 12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Avatar(m, Modifier)
                         T(m.from, 16, Semi, mod = Modifier.weight(1f).padding(start = 12.dp))
@@ -275,7 +287,7 @@ fun App(vm: MailViewModel = viewModel()) {
                     T(m.subject, 18, Bold)
                     val text = full
                     if (text == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else if (html == true) HtmlBody(text, Modifier.weight(1f))
+                    else if (html == true) HtmlBody(text, Modifier.weight(1f), barHeight, mirror)
                     else PlainBody(text, ink)
                 }
             }
@@ -313,7 +325,7 @@ fun App(vm: MailViewModel = viewModel()) {
                         Input(query, "Search", { query = it }, Modifier.weight(1f).padding(start = 8.dp))
                     }
                 }
-                if (query.isNotBlank() || filter.isNotEmpty()) MailList(hits, null, Modifier.weight(1f), results, ::open)
+                if (query.isNotBlank() || filter.isNotEmpty()) MailList(hits, null, Modifier.weight(1f), results, onOpen = ::open)
                 else Column(Modifier.weight(1f).verticalScroll(suggestions).padding(16.dp).padding(bottom = LocalBarHeight.current),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Tile("user", "Unread", Modifier.fillMaxWidth()) { filter = "Unread" }
@@ -380,7 +392,7 @@ fun App(vm: MailViewModel = viewModel()) {
 fun Page(
     top: @Composable RowScope.(LayerBackdrop?) -> Unit = {}, bar: @Composable RowScope.(LayerBackdrop?) -> Unit = {},
     overlay: @Composable BoxScope.(LayerBackdrop) -> Unit = {},
-    under: Boolean = false, capture: Boolean = true, inset: Dp = 56.dp, topPad: Dp = 6.dp, bg: Color = MaterialTheme.colorScheme.background,
+    under: Boolean = false, capture: Boolean = true, inset: Dp = 56.dp, topPad: Dp = 6.dp, barSide: Dp = 16.dp, behind: @Composable BoxScope.() -> Unit = {}, bg: Color = MaterialTheme.colorScheme.background,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val b = rememberLayerBackdrop()
@@ -388,7 +400,7 @@ fun Page(
     val barHeight = with(LocalDensity.current) { barPx.toDp() }
     Box(Modifier.fillMaxSize()) {
         // a WebView must stay out of the captured layer, or drawing the glass crashes the app
-        if (!capture) Box(Modifier.matchParentSize().layerBackdrop(b).background(bg))
+        if (!capture) Box(Modifier.matchParentSize().layerBackdrop(b).background(bg), content = behind)
         Column(Modifier.fillMaxSize().then(if (capture) Modifier.layerBackdrop(b).background(bg) else Modifier)
             .then(if (under) Modifier else Modifier.statusBarsPadding().padding(top = inset))) {
             CompositionLocalProvider(LocalBarHeight provides barHeight) { content() }
@@ -396,7 +408,7 @@ fun Page(
         Row(Modifier.align(Alignment.TopCenter).statusBarsPadding().fillMaxWidth().padding(16.dp, topPad),
             Arrangement.SpaceBetween, Alignment.CenterVertically) { top(b) }
         Column(Modifier.align(Alignment.BottomCenter).onSizeChanged { barPx = it.height }.navigationBarsPadding().imePadding().fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp)) {
+            .padding(start = barSide, end = barSide, top = 8.dp, bottom = 24.dp)) {
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.Bottom) { bar(b) }
         }
         CompositionLocalProvider(LocalBarHeight provides barHeight) { overlay(b) } // drawn last, outside the recorded layer, so menus can blur it
@@ -553,12 +565,25 @@ fun MailList(
     list: List<Mail>, selected: Set<Int>?,
     modifier: Modifier = Modifier,
     state: LazyListState = rememberLazyListState(),
+    pull: Pull? = null, refreshing: Boolean = false, onRefresh: () -> Unit = {},
     onOpen: (Mail) -> Unit,
 ) {
-    LazyColumn(modifier.fillMaxWidth(), state, contentPadding = PaddingValues(bottom = LocalBarHeight.current)) {
-        if (list.isEmpty()) item { T("Nothing here", 15, color = Gray, mod = Modifier.padding(16.dp)) }
-        items(list, key = { it.id }, contentType = { "mail" }) { m ->
-            MailRow(m, selected?.contains(m.id) == true) { onOpen(m) }
+    // if the list is resting at the top, new mail comes into view; otherwise the position is kept
+    val newest = list.firstOrNull()?.id
+    remember(newest) {
+        Snapshot.withoutReadObservation {
+            if (state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset == 0 && !state.isScrollInProgress) state.requestScrollToItem(0)
+        }
+        newest
+    }
+    val area = if (pull == null) Modifier else Modifier.pullGesture(pull, state, refreshing, onRefresh)
+    val moved = if (pull == null) Modifier else Modifier.graphicsLayer { translationY = pull.offset }
+    Box(modifier.fillMaxWidth().then(area)) {
+        LazyColumn(Modifier.fillMaxSize().then(moved), state, contentPadding = PaddingValues(bottom = LocalBarHeight.current)) {
+            if (list.isEmpty()) item { T("Nothing here", 15, color = Gray, mod = Modifier.padding(16.dp)) }
+            items(list, key = { it.id }, contentType = { "mail" }) { m ->
+                MailRow(m, selected?.contains(m.id) == true) { onOpen(m) }
+            }
         }
     }
 }

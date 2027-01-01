@@ -86,6 +86,110 @@ object Net {
 
     private fun inbox(store: Store) = store.getFolder("INBOX").apply { open(javax.mail.Folder.READ_ONLY) }
 
+    private val kept = java.util.concurrent.ConcurrentHashMap<String, Store>()
+    fun disconnect(email: String) { kept.remove(email)?.let { runCatching { it.close() } } }
+
+    /**
+     * Fetches only what arrived after the saved checkpoint ("uidValidity:uidNext").
+     * Returns false when there is no usable checkpoint, so a full sync is needed.
+     */
+    fun quick(
+        a: MailAccount, secret: () -> String, db: MailDb, view: Folder, trigger: Trigger,
+        active: () -> Boolean, progress: (String, Int, Int) -> Unit,
+    ): Boolean {
+        if (!a.protocol.startsWith("imap")) return false
+        val mark = db.checkpoint(a.email, 0)?.split(':')?.map { it.toLong() } ?: return false
+        val (validity, next) = mark
+        try {
+            val store = kept[a.email]?.takeIf { it.isConnected } ?: store(a, secret()).also { kept[a.email] = it }
+            var arrived = false
+            val inbox = inbox(store) as IMAPFolder
+            try {
+                val now = inbox.uidNext
+                if (inbox.uidValidity != validity || now < 0) return false
+                if (now > next) {
+                    val known = db.uids(a.email)
+                    val found = inbox.getMessagesByUID(next, UIDFolder.LASTUID).filterNotNull()
+                        .filter { inbox.getUID(it) >= next && uidOf(inbox, it) !in known }.reversed()
+                    arrived = found.isNotEmpty()
+                    val labels = if (arrived) Labels.read(inbox, next) else null
+                    val important = if (arrived) gmail(inbox, "is:important", next).orEmpty() else emptySet()
+                    var done = 0
+                    for (chunk in found.chunked(50)) {
+                        if (!active()) return true
+                        progress("Fetching new mail", done, found.size)
+                        inbox.fetch(chunk.toTypedArray(), FetchProfile().apply {
+                            add(UIDFolder.FetchProfileItem.UID); add(FetchProfile.Item.ENVELOPE); add(FetchProfile.Item.FLAGS)
+                        })
+                        db.saveHeaders(a.email, chunk.mapNotNull { message ->
+                            runCatching {
+                                val uid = uidOf(inbox, message)
+                                val m = header(message as MimeMessage, uid).copy(
+                                    starred = message.isSet(Flags.Flag.FLAGGED), important = inbox.getUID(message) in important,
+                                )
+                                uid to m.copy(category = labels?.of(inbox.getUID(message), m) ?: Sorter.classify(m))
+                            }.getOrNull()
+                        })
+                        done += chunk.size
+                    }
+                    // the headers are committed; contents still missing stay pending and are retried
+                    db.checkpoint(a.email, 0, "$validity:$now")
+                }
+            } finally {
+                if (inbox.isOpen) inbox.close(false)
+            }
+            if ((arrived || trigger != Trigger.Poll) && db.pending(a.email).isNotEmpty()) download(a, secret(), db, active, progress)
+
+            // Spam is watched alongside the inbox; a pull inside another folder refreshes that folder
+            val remote = others.firstOrNull { it.target == view } ?: others.first { it.target == Folder.Spam }
+            val (folder, gmailArchive) = locate(store, remote)
+            if (folder != null) {
+                val state = (folder as IMAPFolder).let { "${it.uidValidity}:${it.uidNext}" }
+                if (trigger == Trigger.Manual || state != db.checkpoint(a.email, remote.slot)) {
+                    syncFolder(a, folder, remote, gmailArchive, db, active, progress)
+                    if (active()) db.checkpoint(a.email, remote.slot, state)
+                }
+            }
+            return true
+        } catch (e: Exception) {
+            disconnect(a.email)
+            throw e
+        }
+    }
+
+    private fun locate(store: Store, remote: Remote): Pair<javax.mail.Folder?, Boolean> {
+        val folders = store.defaultFolder.list("*")
+        fun find(flag: String, names: Set<String>) =
+            folders.firstOrNull { f -> (f as? IMAPFolder)?.attributes?.any { it.equals("\\$flag", true) } == true }
+                ?: folders.firstOrNull { it.name.lowercase() in names }
+        val allMail = find("All", emptySet())
+        // Gmail has no Archive folder: it is All Mail minus everything that lives elsewhere
+        val gmailArchive = remote.target == Folder.Archive && allMail != null
+        val folder = if (gmailArchive || remote.gmailQuery != null) allMail else find(remote.flag, remote.names)
+        return folder to gmailArchive
+    }
+
+    /** Gmail's own categories, optionally only for messages from a UID onwards. */
+    private class Labels(val promotions: Set<Long>, val social: Set<Long>, val updates: Set<Long>, val forums: Set<Long>, val purchases: Set<Long>) {
+        fun of(uid: Long, m: Mail) = when {
+            uid in purchases -> Category.Transactions
+            uid in social -> Category.Social
+            uid in promotions -> Category.Promotions
+            uid in forums -> Category.Forums
+            Sorter.isTransaction(m.subject) -> Category.Transactions
+            uid in updates -> Category.Updates
+            else -> Category.Primary
+        }
+
+        companion object {
+            fun read(folder: IMAPFolder, from: Long? = null): Labels? {
+                val promotions = gmail(folder, "category:promotions", from) ?: return null
+                fun ids(name: String) = gmail(folder, "category:$name", from).orEmpty()
+                return Labels(promotions, ids("social"), ids("updates"), ids("forums"), ids("purchases"))
+            }
+        }
+    }
+
     /**
      * Phase 1 lists every message from its headers, so the inbox fills within seconds.
      * Phase 2 downloads the contents over several connections. Both resume where they stopped.
@@ -95,6 +199,7 @@ object Net {
         progress("Connecting", 0, 0)
         store(a, secret).use { store ->
             val inbox = inbox(store)
+            val mark = (inbox as? IMAPFolder)?.takeIf { it.uidNext > 0 }?.let { "${it.uidValidity}:${it.uidNext}" }
             progress("Reading message list", 0, 0)
             val all = inbox.messages
             inbox.fetch(all, FetchProfile().apply { add(UIDFolder.FetchProfileItem.UID); add(FetchProfile.Item.FLAGS) })
@@ -115,6 +220,7 @@ object Net {
                 done += chunk.size
                 progress("Listing messages", done, remote.size)
             }
+            mark?.let { db.checkpoint(a.email, 0, it) }
             sort(a, inbox, db, remote.size)
             marks(a, inbox, db, remote)
         }
@@ -140,20 +246,14 @@ object Net {
 
     /** Mirrors the newest 100 messages of every other folder the server offers. */
     private fun syncOthers(a: MailAccount, secret: String, db: MailDb, active: () -> Boolean, progress: (String, Int, Int) -> Unit) = store(a, secret).use { store ->
-        val folders = store.defaultFolder.list("*")
-        fun find(flag: String, names: Set<String>) =
-            folders.firstOrNull { f -> (f as? IMAPFolder)?.attributes?.any { it.equals("\\$flag", true) } == true }
-                ?: folders.firstOrNull { it.name.lowercase() in names }
-        val allMail = find("All", emptySet())
         // rows from the previous version's spam numbering
         db.uids(a.email).filter { it < Long.MIN_VALUE / 2 && ((it - Long.MIN_VALUE) shr 48) !in 1L..7L }.forEach { db.delete(a.email, it) }
         for (remote in others) {
             if (!active()) break
-            // Gmail has no Archive folder: it is All Mail minus everything that lives elsewhere
-            val gmailArchive = remote.target == Folder.Archive && allMail != null
-            val folder = if (gmailArchive || remote.gmailQuery != null) allMail else find(remote.flag, remote.names)
-            if (folder == null) continue
-            runCatching { syncFolder(a, folder, remote, gmailArchive, db, active, progress) }
+            runCatching {
+                val (folder, gmailArchive) = locate(store, remote)
+                if (folder != null) syncFolder(a, folder, remote, gmailArchive, db, active, progress)
+            }
         }
     }
 
@@ -218,41 +318,26 @@ object Net {
 
     /** Runs right after listing, so categories appear before the contents have downloaded. */
     private fun sort(a: MailAccount, inbox: javax.mail.Folder, db: MailDb, count: Int) {
-        val folder = inbox as? IMAPFolder
-        val promotions = folder?.let { gmail(it, "category:promotions") }
-        if (folder == null || promotions == null) {
+        val labels = (inbox as? IMAPFolder)?.let { Labels.read(it) }
+        if (labels == null) {
             // not Gmail: apply our own rules, again only when the mailbox has changed
             if (sorted[a.email] != count) db.categorize(a.email) { _, m -> Sorter.classify(m) }
             sorted[a.email] = count
             return
         }
-        val social = gmail(folder, "category:social").orEmpty()
-        val updates = gmail(folder, "category:updates").orEmpty()
-        val forums = gmail(folder, "category:forums").orEmpty()
-        val purchases = gmail(folder, "category:purchases").orEmpty()
-        val state = listOf(promotions, social, updates, forums, purchases, count).hashCode()
+        val state = listOf(labels.promotions, labels.social, labels.updates, labels.forums, labels.purchases, count).hashCode()
         if (sorted[a.email] == state) return
-        db.categorize(a.email) { key, m ->
-            val uid = key and 0xFFFFFFFFL
-            when {
-                uid in purchases -> Category.Transactions
-                uid in social -> Category.Social
-                uid in promotions -> Category.Promotions
-                uid in forums -> Category.Forums
-                Sorter.isTransaction(m.subject) -> Category.Transactions
-                uid in updates -> Category.Updates
-                else -> Category.Primary
-            }
-        }
+        db.categorize(a.email) { key, m -> labels.of(key and 0xFFFFFFFFL, m) }
         sorted[a.email] = state
     }
 
     /** Asks Gmail which messages it put in a category. Null when the server isn't Gmail. */
     @Suppress("UNCHECKED_CAST")
-    private fun gmail(folder: IMAPFolder, query: String): Set<Long>? = folder.doCommand { p ->
+    private fun gmail(folder: IMAPFolder, query: String, from: Long? = null): Set<Long>? = folder.doCommand { p ->
         if (!p.hasCapability("X-GM-EXT-1")) null else {
             val args = Argument()
             args.writeAtom("SEARCH")
+            if (from != null) { args.writeAtom("UID"); args.writeAtom("$from:*") }
             args.writeAtom("X-GM-RAW")
             args.writeString(query)
             val responses = p.command("UID", args)
@@ -273,12 +358,12 @@ object Net {
     private fun download(a: MailAccount, secret: String, db: MailDb, active: () -> Boolean, progress: (String, Int, Int) -> Unit) {
         val pending = db.pending(a.email)
         if (pending.isEmpty()) return
-        val total = db.uids(a.email).count { it >= 0 }
-        val done = AtomicInteger(total - pending.size)
+        val total = pending.size // progress counts only the backlog
+        val done = AtomicInteger()
         val queue = ConcurrentLinkedQueue(pending)
         progress("Downloading messages", done.get(), total)
         // Mail servers cap connections per account; 4 is fast without being refused
-        val workers = if (a.protocol.startsWith("imap")) 4 else 1
+        val workers = if (a.protocol.startsWith("imap")) minOf(4, (total + 19) / 20) else 1
         val pool = Executors.newFixedThreadPool(workers)
         try {
             val jobs = List(workers) {

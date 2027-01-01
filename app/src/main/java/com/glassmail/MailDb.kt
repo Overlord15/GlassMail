@@ -241,11 +241,16 @@ class MailDb private constructor(private val context: Context) : SQLiteOpenHelpe
         return ids.filterTo(HashSet()) { id -> runCatching { plainText(body(email, id).orEmpty()).contains(query, true) }.getOrDefault(false) }
     }
 
+    private val marks = context.getSharedPreferences("sync", Context.MODE_PRIVATE)
+    fun checkpoint(email: String, slot: Int): String? = marks.getString("${hash(email)}/$slot", null)
+    fun checkpoint(email: String, slot: Int, value: String) = marks.edit().putString("${hash(email)}/$slot", value).apply()
+
     fun delete(email: String, uid: Long) { writableDatabase.delete("mail", "account=? AND uid=?", arrayOf(hash(email), "$uid")) }
     fun clear(email: String) {
         writableDatabase.delete("mail", "account=?", arrayOf(hash(email)))
         snapshotFile(email).delete()
         marksFile(email).delete()
+        marks.edit().apply { for (slot in 0..7) remove("${hash(email)}/$slot") }.apply()
     }
 
     companion object {
